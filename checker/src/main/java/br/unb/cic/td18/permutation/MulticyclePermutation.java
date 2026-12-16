@@ -1,0 +1,201 @@
+package br.unb.cic.td18.permutation;
+
+import lombok.Getter;
+import lombok.val;
+
+import java.util.*;
+import java.util.function.Function;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+public class MulticyclePermutation implements Collection<Cycle>, Permutation {
+
+    public static final byte[][] CANONICAL_BETA_BYTE;
+
+    static {
+        CANONICAL_BETA_BYTE = new byte[2000][];
+        for (var i = 1; i < 2000; i++) {
+            val beta = new int[i];
+            val b_beta = new byte[i];
+            for (var j = 0; j < i; j++) {
+                beta[j] = j;
+                b_beta[j] = (byte) j;
+            }
+
+            CANONICAL_BETA_BYTE[i] = b_beta;
+        }
+    }
+
+    private final List<Cycle> cycles;
+
+    @Getter
+    final Set<Integer> symbols;
+
+    private int numberOfEvenCycles;
+
+    byte[] oneLineNotation;
+
+    public MulticyclePermutation() {
+        cycles = new ArrayList<>();
+        symbols = new HashSet<>();
+    }
+
+    public MulticyclePermutation(final int expectedCycleCount, final int expectedSymbolCount) {
+        cycles = new ArrayList<>(expectedCycleCount);
+        symbols = new HashSet<>(Math.max(1,
+                (int) Math.ceil(expectedSymbolCount / 0.75)));
+    }
+
+    public MulticyclePermutation(final Cycle cycle) {
+        this();
+        this.add(cycle);
+    }
+
+    public MulticyclePermutation(final Collection<Cycle> cycles) {
+        this(cycles.size(), cycles.stream().mapToInt(Cycle::size).sum());
+        this.addAll(cycles);
+    }
+
+    @Override
+    public boolean equals(final Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+
+        return Objects.equals(cycles, ((MulticyclePermutation) o).cycles);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(cycles);
+    }
+
+    @Override
+    public String toString() {
+        if (this.isEmpty()) {
+            return "()";
+        }
+
+        val result = new StringBuilder();
+        cycles.forEach(result::append);
+
+        return result.toString();
+    }
+
+    public Cycle asNCycle() {
+        if (this.size() > 1) {
+            throw new RuntimeException("NONCYCLICPERMUTATION");
+        }
+
+        return cycles.stream().findFirst().get();
+    }
+
+    public int image(final int a) {
+        for (val cycle : cycles) {
+            if (cycle.contains(a)) {
+                return cycle.image(a);
+            }
+        }
+
+        return a;
+    }
+
+    public boolean isIdentity() {
+        return this.isEmpty() || (stream().filter((cycle) -> cycle.size() == 1).count() == this.size());
+    }
+
+    public int getMaxSymbol() {
+        return getSymbols().stream().max(Comparator.comparing(Function.identity())).orElse(-1);
+    }
+
+    @Override
+    public int size() {
+        return cycles.size();
+    }
+
+    @Override
+    public boolean isEmpty() {
+        return cycles.isEmpty();
+    }
+
+    @Override
+    public boolean contains(final Object o) {
+        return symbols.contains(o);
+    }
+
+    @Override
+    public Iterator<Cycle> iterator() {
+        return cycles.iterator();
+    }
+
+    @Override
+    public Object[] toArray() {
+        return cycles.toArray();
+    }
+
+    @Override
+    public <T> T[] toArray(final T[] a) {
+        return cycles.toArray(a);
+    }
+
+    @Override
+    public boolean add(final Cycle cycle) {
+        numberOfEvenCycles += cycle.size() % 2;
+
+        val symbols = cycle.getSymbols();
+        for (final int s : symbols) {
+            this.symbols.add(s);
+        }
+
+        return cycles.add(cycle);
+    }
+
+    @Override
+    public boolean addAll(final Collection<? extends Cycle> c) {
+        c.forEach(this::add);
+        return true;
+    }
+
+    @Override
+    public boolean remove(final Object o) {
+        val cycle = (Cycle) o;
+        if (cycle.isEven()) {
+            numberOfEvenCycles--;
+        }
+
+        Arrays.stream(cycle.getSymbols()).forEach(symbols::remove);
+
+        return cycles.remove(o);
+    }
+
+    @Override
+    public boolean removeAll(final Collection<?> c) {
+        c.forEach(o -> {
+            val cycle = (Cycle) o;
+            if (cycle.isEven()) {
+                numberOfEvenCycles--;
+            }
+
+            Arrays.stream(cycle.getSymbols()).forEach(symbols::remove);
+        });
+        return cycles.removeAll(c);
+    }
+
+    @Override
+    public boolean containsAll(final Collection<?> c) {
+        return new HashSet<>(cycles).containsAll(c);
+    }
+
+    @Override
+    public boolean retainAll(final Collection<?> c) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void clear() {
+        cycles.clear();
+    }
+}

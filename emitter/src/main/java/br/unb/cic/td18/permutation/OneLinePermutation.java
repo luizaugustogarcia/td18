@@ -1,0 +1,29 @@
+package br.unb.cic.td18.permutation;
+
+import java.util.Arrays;
+
+/**
+ * Immutable one-line permutation passed to the native exact sorter.
+ */
+public final class OneLinePermutation {
+
+    private final byte[] oneLine;
+
+    public OneLinePermutation(final byte[] oneLine) {
+        this.oneLine = oneLine.clone();
+    }
+
+    public byte[] getOneLine() {
+        return oneLine.clone();
+    }
+
+    @Override
+    public boolean equals(final Object object) {
+        return object instanceof OneLinePermutation other && Arrays.equals(oneLine, other.oneLine);
+    }
+
+    @Override
+    public int hashCode() {
+        return Arrays.hashCode(oneLine);
+    }
+}

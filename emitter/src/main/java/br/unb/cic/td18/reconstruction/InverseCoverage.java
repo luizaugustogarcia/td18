@@ -1,0 +1,207 @@
+package br.unb.cic.td18.reconstruction;
+
+import br.unb.cic.td18.base.GpuDeviceLayout;
+import br.unb.cic.td18.bracelet.DirectTwistedBraceletGenerator;
+import br.unb.cic.td18.reduction.ThreeTranspositionReductionRule;
+import br.unb.cic.td18.model.CyclicTargetPair;
+import lombok.val;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
+
+/**
+ * Three inverse waves, both gain branches, both endpoints, and disk-backed deduplication.
+ */
+public final class InverseCoverage {
+
+    private InverseCoverage() {
+    }
+
+    public record Result(long reducedPairs, long afterTwo, long afterOne, long roots, long unresolved) {
+    }
+
+    public static Result resolve(final DiskStateSet reducedPairs,
+            final Path work,
+            final BiPredicate<CyclicTargetPair, Integer> cpu,
+            final BiPredicate<CyclicTargetPair, Integer> gpu,
+            final Function<List<DiskStateSet.State>, boolean[]> lookup,
+            final BiPredicate<CyclicTargetPair, Integer> prefetchGpu) {
+        final long count = reducedPairs.seal();
+        val completed = new LongAdder();
+
+        try (val afterTwo = new DiskStateSet(work.resolve("after-two"))) {
+            try (val progress = new ReconstructionProgress("Inverse reconstruction after-two generation (reduced pair classes)", count, completed::sum)) {
+                reducedPairs.forEachConcurrently(workers(),
+                        state -> {
+                            require(state, 0);
+                            afterTwo.addGenerated(ThreeTranspositionReductionRule.ROOT_ALLOWANCE - 2,
+                                    output -> InverseReconstruction.generatePredecessors(state.pair(), 2, output));
+                            completed.increment();
+                        });
+            }
+
+            val checkpoint = new InverseCoverageCheckpoint(InverseCoverageCheckpoint.Stage.AFTER_TWO, count, afterTwo.seal(), -1, -1);
+            checkpoint.write(work);
+
+            return afterTwo(checkpoint, afterTwo, work, cpu, gpu, lookup, prefetchGpu);
+        }
+    }
+
+    public static Result resume(final Path source,
+            final Path work,
+            final BiPredicate<CyclicTargetPair, Integer> cpu,
+            final BiPredicate<CyclicTargetPair, Integer> gpu,
+            final Function<List<DiskStateSet.State>, boolean[]> lookup,
+            final BiPredicate<CyclicTargetPair, Integer> prefetchGpu) {
+        val checkpoint = InverseCoverageCheckpoint.read(source);
+        final String name = checkpoint.stage() == InverseCoverageCheckpoint.Stage.AFTER_TWO ? "after-two" : checkpoint.stage() == InverseCoverageCheckpoint.Stage.AFTER_ONE ? "after-one" : "roots";
+        final long count = checkpoint.stage() == InverseCoverageCheckpoint.Stage.AFTER_TWO ? checkpoint.afterTwo() : checkpoint.stage() == InverseCoverageCheckpoint.Stage.AFTER_ONE ? checkpoint.afterOne() : checkpoint.roots();
+
+        // Every resumed wave validates its inventory during mandatory processing.
+        try (val states = DiskStateSet.openSealedForScan(source.resolve(name), count)) {
+            return switch(checkpoint.stage()) {
+                case AFTER_TWO ->
+                    afterTwo(checkpoint, states, work, cpu, gpu, lookup, prefetchGpu);
+                case AFTER_ONE ->
+                    afterOne(checkpoint, states, work, cpu, gpu, lookup, prefetchGpu);
+                case ROOTS ->
+                    roots(checkpoint, states, work, cpu, gpu, lookup);
+            };
+        }
+    }
+
+    private static Result afterTwo(final InverseCoverageCheckpoint checkpoint,
+            final DiskStateSet states,
+            final Path work,
+            final BiPredicate<CyclicTargetPair, Integer> cpu,
+            final BiPredicate<CyclicTargetPair, Integer> gpu,
+            final Function<List<DiskStateSet.State>, boolean[]> lookup,
+            final BiPredicate<CyclicTargetPair, Integer> prefetchGpu) {
+        try (val afterOne = new DiskStateSet(work.resolve("after-one"))) {
+            ReconstructionPipeline.process(states,
+                    work.resolve("after-two-search.queue"),
+                    workers(),
+                    ReconstructionPipeline.configuredGpuWorkers(),
+                    checked(lookup, 1),
+                    cpu,
+                    gpu,
+                    state -> {
+                        require(state, 1);
+                        afterOne.addGenerated(ThreeTranspositionReductionRule.ROOT_ALLOWANCE - 1,
+                                output -> {
+                                    for (final int gain : new int[] { 2, 3 }) {
+                                        InverseReconstruction.generatePredecessors(state.pair(), gain, output);
+                                    }
+                                });
+                    });
+
+            val next = new InverseCoverageCheckpoint(InverseCoverageCheckpoint.Stage.AFTER_ONE, checkpoint.reducedPairs(), checkpoint.afterTwo(), afterOne.seal(), -1);
+            next.write(work);
+
+            return afterOne(next, afterOne, work, cpu, gpu, lookup, prefetchGpu);
+        }
+    }
+
+    private static Result afterOne(final InverseCoverageCheckpoint checkpoint,
+            final DiskStateSet states,
+            final Path work,
+            final BiPredicate<CyclicTargetPair, Integer> cpu,
+            final BiPredicate<CyclicTargetPair, Integer> gpu,
+            final Function<List<DiskStateSet.State>, boolean[]> lookup,
+            final BiPredicate<CyclicTargetPair, Integer> prefetchGpu) {
+        val layout = new GpuDeviceLayout(GpuDeviceLayout.parseDevices(System.getProperty("td18.gpuDevices", "0")),
+                Integer.getInteger("td18.gpuSlots", 8));
+
+        try (val prefetch = new RootPrefetch(layout.totalSlots(), prefetchGpu, checked(lookup, 3));
+            val roots = new DiskStateSet(work.resolve("roots"), prefetch::publish)) {
+            prefetch.activate();
+            ReconstructionPipeline.process(states,
+                    work.resolve("after-one-search.queue"),
+                    workers(),
+                    ReconstructionPipeline.configuredGpuWorkers(),
+                    checked(lookup, 2),
+                    cpu,
+                    gpu,
+                    state -> {
+                        require(state, 2);
+
+                        final int gain = state.pair().getCurrentCycle().size() == ThreeTranspositionReductionRule.ROOT_SYMBOLS - 1 ? 1 : 0;
+                        roots.addGenerated(ThreeTranspositionReductionRule.ROOT_ALLOWANCE,
+                                output -> InverseReconstruction.generatePredecessors(state.pair(), gain, output));
+                    });
+            roots.prepareScan();
+            prefetch.finish();
+
+            // Count while processing roots; publish a counted checkpoint only
+            // after the exhaustive scan and all search workers have joined.
+            val result = roots(checkpoint, roots, work, cpu, gpu, lookup);
+            new InverseCoverageCheckpoint(InverseCoverageCheckpoint.Stage.ROOTS,
+                    checkpoint.reducedPairs(),
+                    checkpoint.afterTwo(),
+                    checkpoint.afterOne(),
+                    result.roots()).write(work);
+
+            return result;
+        }
+    }
+
+    private static Result roots(final InverseCoverageCheckpoint checkpoint,
+            final DiskStateSet states,
+            final Path work,
+            final BiPredicate<CyclicTargetPair, Integer> cpu,
+            final BiPredicate<CyclicTargetPair, Integer> gpu,
+            final Function<List<DiskStateSet.State>, boolean[]> lookup) {
+        val unresolved = new AtomicLong();
+        ReconstructionPipeline.process(states,
+                work.resolve("roots-search.queue"),
+                workers(),
+                ReconstructionPipeline.configuredGpuWorkers(),
+                checked(lookup, 3),
+                cpu,
+                gpu,
+                state -> {
+                    require(state, 3);
+                    unresolved.incrementAndGet();
+                });
+
+        return new Result(checkpoint.reducedPairs(), checkpoint.afterTwo(), checkpoint.afterOne(), states.knownSize(), unresolved.get());
+    }
+
+    private static int workers() {
+        return DirectTwistedBraceletGenerator.configuredWorkerCount();
+    }
+
+    private static Function<List<DiskStateSet.State>, boolean[]> checked(final Function<List<DiskStateSet.State>, boolean[]> lookup,
+            final int stage) {
+        return batch -> {
+            for (val state : batch) {
+                require(state, stage);
+            }
+
+            return lookup == null ? new boolean[batch.size()] : lookup.apply(batch);
+        };
+    }
+
+    private static void require(final DiskStateSet.State state, final int stage) {
+        final int n = state.pair().getCurrentCycle().size(), sortingAllowance = ThreeTranspositionReductionRule.ROOT_ALLOWANCE;
+        final boolean valid = switch(stage) {
+            case 0 ->
+                n == ThreeTranspositionReductionRule.REDUCED_PAIR_SYMBOLS && state.allowance() == sortingAllowance - 3;
+            case 1 ->
+                n == ThreeTranspositionReductionRule.ROOT_SYMBOLS - 3 && state.allowance() == sortingAllowance - 2;
+            case 2 ->
+                (n == ThreeTranspositionReductionRule.ROOT_SYMBOLS - 1 || n == ThreeTranspositionReductionRule.ROOT_SYMBOLS) && state.allowance() == sortingAllowance - 1;
+            case 3 ->
+                n == ThreeTranspositionReductionRule.ROOT_SYMBOLS && state.allowance() == sortingAllowance;
+            default ->
+                false;
+        };
+        if (!valid) {
+            throw new IllegalStateException("Wrong domain or budget in three-transposition reduction inverse stage " + stage);
+        }
+    }
+}

@@ -1,0 +1,206 @@
+package br.unb.cic.td18.certificate;
+
+import br.unb.cic.td18.model.CyclicTargetPair;
+import br.unb.cic.td18.permutation.Cycle;
+import br.unb.cic.td18.runtime.CheckerParallelism;
+import lombok.val;
+import org.rocksdb.ColumnFamilyDescriptor;
+import org.rocksdb.ColumnFamilyHandle;
+import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.DBOptions;
+import org.rocksdb.Options;
+import org.rocksdb.ReadOptions;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Consumer;
+
+/**
+ * Read-only intrinsic witness and unresolved-marker store.
+ */
+public final class CertificateStore implements AutoCloseable {
+
+    public static final int FORMAT_VERSION = 2;
+    private static final byte[] OBSTRUCTIONS = "obstructions".getBytes(StandardCharsets.UTF_8);
+
+    static {
+        RocksDB.loadLibrary();
+    }
+
+    private final DBOptions options = new DBOptions().setMaxOpenFiles(256);
+    private final ColumnFamilyOptions witnessOptions = new ColumnFamilyOptions();
+    private final ColumnFamilyOptions obstructionOptions = new ColumnFamilyOptions();
+    final ReadOptions reads = new ReadOptions().setFillCache(false);
+    final ArrayList<ColumnFamilyHandle> handles = new ArrayList<>();
+    private final int workers = CheckerParallelism.workers();
+    private final ExecutorService replayWorkers = Executors.newFixedThreadPool(workers,
+            Thread.ofPlatform().daemon(true).name("certificate-replay-", 0).factory());
+    final RocksDB database;
+
+    public CertificateStore(final Path directory) {
+        RocksDB opened = null;
+
+        try (val listing = new Options()) {
+            val families = RocksDB.listColumnFamilies(listing, directory.toString());
+            if (families.size() != 2
+                    || families.stream().noneMatch(x -> Arrays.equals(x, RocksDB.DEFAULT_COLUMN_FAMILY))
+                    || families.stream().noneMatch(x -> Arrays.equals(x, OBSTRUCTIONS))) {
+                throw new IllegalStateException("Unsupported certificate format: expected version-2 two-family schema");
+            }
+
+            opened = RocksDB.openReadOnly(options,
+                    directory.toString(),
+                    List.of(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, witnessOptions),
+                            new ColumnFamilyDescriptor(OBSTRUCTIONS, obstructionOptions)),
+                    handles);
+            database = opened;
+
+            val marker = database.get(handles.get(0), "td18-schema".getBytes(StandardCharsets.UTF_8));
+            if (!Arrays.equals(marker, "joint-selection-v3".getBytes(StandardCharsets.UTF_8))) {
+                throw new IllegalStateException("Missing or unsupported certificate format marker");
+            }
+        } catch (final RocksDBException | RuntimeException failure) {
+            handles.forEach(ColumnFamilyHandle::close);
+            if (opened != null) {
+                opened.close();
+            }
+
+            closeOptions();
+            throw new IllegalStateException("Cannot open certificate database " + directory, failure);
+        }
+    }
+
+    /**
+     * Position-preserving RocksDB multiGet followed by parallel independent replay of every hit.
+     */
+    public boolean[] findAll(final List<CyclicTargetPair> pairs, final int allowance) {
+        if (allowance < 0) {
+            throw new IllegalArgumentException("Negative move budget");
+        }
+        if (pairs.isEmpty()) {
+            return new boolean[0];
+        }
+
+        val keys = new byte[pairs.size()][];
+        parallelRanges(pairs.size(),
+                (first, last) -> {
+                    for (int i = first; i < last; i++) {
+                        keys[i] = CertificateCodec.canonicalKeyFor(pairs.get(i));
+                    }
+                });
+
+        val encoded = new byte[pairs.size()][];
+        parallelRanges(pairs.size(),
+                (first, last) -> {
+                    val keySlice = Arrays.asList(keys).subList(first, last);
+                    final List<byte[]> values;
+
+                    try {
+                        values = database.multiGetAsList(Collections.nCopies(keySlice.size(), handles.get(0)), keySlice);
+                    } catch (final RocksDBException failure) {
+                        throw new IllegalStateException("Cannot bulk-read certificates", failure);
+                    }
+                    if (values.size() != keySlice.size()) {
+                        throw new IllegalStateException("Incomplete certificate multiGet response");
+                    }
+                    for (int i = first; i < last; i++) {
+                        encoded[i] = values.get(i - first);
+                    }
+                });
+
+        val present = new boolean[pairs.size()];
+        parallelRanges(pairs.size(),
+                (first, last) -> {
+                    for (int i = first; i < last; i++) {
+                        final byte[] value = encoded[i];
+                        if (value == null) {
+                            continue;
+                        }
+
+                        val result = CertificateCodec.decodeResult(value);
+                        val pair = pairForReplay(pairs.get(i), keys[i]);
+                        final int required = CertificateValidator.validatedRequiredAllowance(pair, result, obligationAllowance(pair.getCurrentCycle().size()));
+                        present[i] = required <= allowance;
+                    }
+                });
+
+        return present;
+    }
+
+    static CyclicTargetPair pairForReplay(final CyclicTargetPair pair, final byte[] canonicalKey) {
+        // A normalized persisted pair may already equal its computed orbit minimum.
+        // Compare its actual images before reusing it; untrusted keys never confer this fact.
+        return CertificateCodec.matchesNormalizedPair(canonicalKey, pair) ? pair : pair.canonicalRepresentative();
+    }
+
+    static int obligationAllowance(final int domain) {
+        if (domain < 1 || domain > br.unb.cic.td18.reduction.KnownDiameters.ROOT_SYMBOLS) {
+            throw new IllegalArgumentException("Invalid certificate domain");
+        }
+
+        return br.unb.cic.td18.reduction.KnownDiameters.MAX_ALLOWANCE;
+    }
+
+    private void parallelRanges(final int size, final RangeAction action) {
+        final int taskCount = Math.min(workers, size);
+        final int chunk = (size + taskCount - 1) / taskCount;
+        val futures = new ArrayList<Future<?>>(taskCount);
+        for (int first = 0; first < size; first += chunk) {
+            final int from = first, to = Math.min(size, first + chunk);
+            futures.add(replayWorkers.submit(() -> action.run(from, to)));
+        }
+
+        try {
+            for (val future : futures) {
+                future.get();
+            }
+        } catch (final InterruptedException failure) {
+            futures.forEach(future -> future.cancel(true));
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Certificate replay interrupted", failure);
+        } catch (final ExecutionException failure) {
+            futures.forEach(future -> future.cancel(true));
+
+            val cause = failure.getCause();
+            if (cause instanceof Error fatal) {
+                throw fatal;
+            }
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("Certificate replay failed", cause);
+        }
+    }
+
+    @FunctionalInterface
+    private interface RangeAction {
+
+        void run(final int first, final int last);
+    }
+
+    @Override
+    public void close() {
+        replayWorkers.shutdownNow();
+        handles.forEach(ColumnFamilyHandle::close);
+        database.close();
+        closeOptions();
+    }
+
+    private void closeOptions() {
+        reads.close();
+        witnessOptions.close();
+        obstructionOptions.close();
+        options.close();
+    }
+}

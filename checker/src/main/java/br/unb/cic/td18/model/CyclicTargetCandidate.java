@@ -1,0 +1,228 @@
+package br.unb.cic.td18.model;
+
+import br.unb.cic.td18.permutation.Cycle;
+import br.unb.cic.td18.permutation.MulticyclePermutation;
+import br.unb.cic.td18.permutation.PermutationGroups;
+import br.unb.cic.td18.search.CyclicOrderOperations;
+import lombok.val;
+
+import java.util.Arrays;
+import java.util.Optional;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
+
+/**
+ * Unchecked realizability candidate {@code (omega, beta)}.
+ *
+ * <p>The current cycle {@code beta} is an {@code N}-cycle and {@code omega} is
+ * a permutation on the same domain, represented by disjoint explicit cycles;
+ * omitted symbols are algebraic fixed points. The candidate becomes a
+ * cyclic-target pair exactly when {@code omega * beta} is also an
+ * {@code N}-cycle.
+ */
+public sealed class CyclicTargetCandidate permits CyclicTargetPair {
+
+    private final MulticyclePermutation omega;
+    final Cycle beta;
+    private volatile int[] omegaImages;
+    private volatile int structuralHashCode;
+    private volatile boolean structuralHashCodeComputed;
+
+    private volatile MulticyclePermutation product;
+    private volatile StandardizedEncodingWord standardizedWord;
+    volatile TwistedBraceletKey twistedBraceletKey;
+
+    /**
+     * Constructs from either borrowed inputs or freshly decoded owned inputs.
+     * The owned path is reserved for factories in this package so that a word
+     * need not be decoded and then copied immediately.
+     */
+    protected CyclicTargetCandidate(final MulticyclePermutation omega, final Cycle beta, final boolean takeOwnership) {
+        this(omega, beta, takeOwnership, true);
+    }
+
+    /**
+     * Internal construction path for objects already proved well formed.
+     */
+    protected CyclicTargetCandidate(final MulticyclePermutation omega,
+            final Cycle beta,
+            final boolean takeOwnership,
+            final boolean validate) {
+        this.beta = takeOwnership ? beta : copy(beta);
+        this.omega = takeOwnership ? omega : copy(omega);
+        if (validate) {
+            validatePermutationRepresentation(this.omega, this.beta);
+        }
+    }
+
+    public MulticyclePermutation getAlgebraicPermutation() {
+        return omega;
+    }
+
+    public Cycle getCurrentCycle() {
+        return beta;
+    }
+
+    /**
+     * Returns {@code omega * beta}; it is a target cycle only after validation.
+     */
+    public MulticyclePermutation getProduct() {
+        var result = product;
+        if (result == null) {
+            synchronized (this) {
+                result = product;
+                if (result == null) {
+                    result = PermutationGroups.computeProduct(true, beta.size(), omega, beta);
+                    product = result;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public StandardizedEncodingWord standardizedEncodingWord() {
+        var result = standardizedWord;
+        if (result == null) {
+            synchronized (this) {
+                result = standardizedWord;
+                if (result == null) {
+                    result = StandardizedEncodingWord.from(omega, beta);
+                    standardizedWord = result;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public TwistedBraceletKey twistedBraceletKey() {
+        var result = twistedBraceletKey;
+        if (result == null) {
+            synchronized (this) {
+                result = twistedBraceletKey;
+                if (result == null) {
+                    result = TwistedBraceletKey.of(this);
+                    twistedBraceletKey = result;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    final void validateEncodedOrientations(final EncodingWord word) {
+        val cycleBySymbol = CyclicOrderOperations.cycleIndex(omega, beta);
+        for (var position = 0; position < word.length(); position++) {
+            val cycle = cycleBySymbol[position];
+            val encodedAsOriented = word.rankAt(position) > 0;
+            val isOriented = CyclicOrderOperations.isOriented(beta, cycle);
+            if (encodedAsOriented != isOriented) {
+                throw new IllegalArgumentException("Encoding rank status disagrees with the decoded cycle orientation");
+            }
+        }
+    }
+
+    private static void validatePermutationRepresentation(final MulticyclePermutation omega, final Cycle beta) {
+        if (beta.size() == 0) {
+            throw new IllegalArgumentException("The current cycle must not be empty");
+        }
+
+        val domain = new boolean[beta.size()];
+        for (val symbol : beta.getSymbols()) {
+            if (symbol < 0 || symbol >= beta.size() || domain[symbol]) {
+                throw new IllegalArgumentException("The current cycle must contain each symbol in 0..N-1 exactly once");
+            }
+
+            domain[symbol] = true;
+        }
+
+        val movedOrExplicit = new boolean[beta.size()];
+        for (val cycle : omega) {
+            if (cycle.size() == 0) {
+                throw new IllegalArgumentException("Algebraic cycles must not be empty");
+            }
+            for (val symbol : cycle.getSymbols()) {
+                if (symbol < 0 || symbol >= beta.size()) {
+                    throw new IllegalArgumentException("Algebraic cycle symbol lies outside the current-cycle domain: " + symbol);
+                }
+                if (movedOrExplicit[symbol]) {
+                    throw new IllegalArgumentException("Algebraic cycles must have disjoint supports: " + symbol);
+                }
+
+                movedOrExplicit[symbol] = true;
+            }
+        }
+    }
+
+    private int[] omegaImages() {
+        var result = omegaImages;
+        if (result == null) {
+            synchronized (this) {
+                result = omegaImages;
+                if (result == null) {
+                    result = new int[beta.size()];
+                    for (var symbol = 0; symbol < result.length; symbol++) {
+                        result[symbol] = omega.image(symbol);
+                    }
+
+                    omegaImages = result;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    static Cycle canonicalCycle(final int size) {
+        if (size <= 0) {
+            throw new IllegalArgumentException("The current-cycle domain must be nonempty");
+        }
+
+        val symbols = new int[size];
+        for (var symbol = 0; symbol < size; symbol++) {
+            symbols[symbol] = symbol;
+        }
+
+        return Cycle.of(symbols);
+    }
+
+    private static Cycle copy(final Cycle cycle) {
+        return Cycle.of(cycle.getSymbols().clone());
+    }
+
+    private static MulticyclePermutation copy(final MulticyclePermutation permutation) {
+        val result = new MulticyclePermutation();
+        for (val cycle : permutation) {
+            result.add(copy(cycle));
+        }
+
+        return result;
+    }
+
+    @Override
+    public boolean equals(final Object object) {
+        return object instanceof CyclicTargetCandidate other
+                && beta.equals(other.beta)
+                && Arrays.equals(omegaImages(), other.omegaImages());
+    }
+
+    @Override
+    public int hashCode() {
+        if (!structuralHashCodeComputed) {
+            synchronized (this) {
+                if (!structuralHashCodeComputed) {
+                    structuralHashCode = 31 * beta.hashCode() + Arrays.hashCode(omegaImages());
+                    structuralHashCodeComputed = true;
+                }
+            }
+        }
+
+        return structuralHashCode;
+    }
+
+    @Override
+    public String toString() {
+        return "CyclicTargetCandidate(omega=" + omega + ", beta=" + beta + ')';
+    }
+}
